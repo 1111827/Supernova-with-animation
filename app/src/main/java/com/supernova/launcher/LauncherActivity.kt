@@ -1226,14 +1226,16 @@ class LauncherActivity :
         val p = viewModel.state.value.prefs
         if (Animations.enabled(p) && p.launchAnimation == LaunchAnimation.SPRING_POP) {
             binding.workspacePager.animate().cancel()
-            binding.workspacePager.scaleX = 0.94f
-            binding.workspacePager.scaleY = 0.94f
-            binding.workspacePager.alpha = 0.75f
-            binding.workspacePager.animate()
-                .scaleX(1f).scaleY(1f).alpha(1f)
-                .setDuration((340L * Animations.factor(p)).toLong().coerceAtLeast(120L))
-                .setInterpolator(android.view.animation.PathInterpolator(0.22f, 1.16f, 0.36f, 1.0f))
-                .start()
+            binding.workspacePager.scaleX = 0.85f
+            binding.workspacePager.scaleY = 0.85f
+            binding.workspacePager.alpha = 0.35f
+            binding.workspacePager.postDelayed({
+                binding.workspacePager.animate()
+                    .scaleX(1f).scaleY(1f).alpha(1f)
+                    .setDuration((460L * Animations.factor(p)).toLong().coerceAtLeast(180L))
+                    .setInterpolator(android.view.animation.OvershootInterpolator(1.75f))
+                    .start()
+            }, 110L)
         }
         // Cleared after onNewIntent, which runs first on the way back in.
         val returning = appReturn.takeIf { startedSinceResume }

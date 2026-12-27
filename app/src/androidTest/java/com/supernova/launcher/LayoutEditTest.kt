@@ -1,0 +1,441 @@
+package com.supernova.launcher
+
+import android.appwidget.AppWidgetManager
+import android.content.Intent
+import android.graphics.Point
+import android.view.accessibility.AccessibilityNodeInfo
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.By
+import androidx.test.uiautomator.UiDevice
+import androidx.test.uiautomator.Until
+import com.supernova.launcher.data.PlacementSpots
+import com.supernova.launcher.data.BackupPayload
+import com.supernova.launcher.data.ContainerType
+import com.supernova.launcher.data.DrawerGroup
+import com.supernova.launcher.data.FolderCopy
+import com.supernova.launcher.data.LaunchableApp
+import com.supernova.launcher.gesture.GestureAction
+import com.supernova.launcher.gesture.GestureBinding
+import com.supernova.launcher.ui.DrawerStyle
+import com.supernova.launcher.ui.ExternalActions
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
+import androidx.viewpager2.widget.ViewPager2
+import com.supernova.launcher.data.ItemType
+import com.supernova.launcher.data.LauncherItem
+import com.supernova.launcher.data.LauncherModel
+import com.supernova.launcher.data.LauncherPrefs
+import com.supernova.launcher.data.Pref
+import com.supernova.launcher.data.WorkspaceGeometry
+import com.supernova.launcher.data.supernovaStore
+import com.supernova.launcher.widget.SupernovaWidgetHost
+import kotlinx.serialization.json.Json
+import java.io.File
+import kotlin.math.abs
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeFalse
+import org.junit.Assume.assumeNotNull
+import org.junit.Assume.assumeTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+
+// The edits a user makes to the home screen, made for real on a device: an
+// icon dragged to a free cell, an icon moved by its screen reader action,
+// and a backup restored over a changed layout.
+//
+// Unlike SmokeTest these change the layout and the settings. Each test
+// starts by remembering the store that holds both, key for key, and ends by
+// putting exactly that back, along with the automatic backups folder,
+// whether it passed or not: the phone is left as it was found. Run them the
+// way SmokeTest's header says, never with Gradle's connected tests.
+@RunWith(AndroidJUnit4::class)
+class LayoutEditTest {
+
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val device = UiDevice.getInstance(instrumentation)
+    private val context = instrumentation.targetContext
+    private val appId = context.packageName
+    private val graph = context.appGraph
+
+    private lateinit var backup: String
+    private lateinit var storeBefore: Preferences
+    private lateinit var modelBefore: LauncherModel
+    private lateinit var prefsBefore: LauncherPrefs
+    private val autoBackups = File(context.filesDir, "auto_backups")
+    private val autoBackupsKept = File(context.cacheDir, "layout-edit-test-auto-backups")
+
+    @Before
+    fun rememberTheLayout() {
+        runBlocking {
+            storeBefore = context.supernovaStore.data.first()
+            prefsBefore = graph.preferences.snapshot()
+            modelBefore = graph.repository.modelFlow.first()
+            backup = graph.repository.exportBackup()
+        }
+        autoBackupsKept.deleteRecursively()
+        if (autoBackups.exists()) autoBackups.copyRecursively(autoBackupsKept, overwrite = true)
+
+        // By class: this build needn't be the default home app.
+        context.startActivity(
+            Intent(context, LauncherActivity::class.java)
+                .setAction(Intent.ACTION_MAIN)
+                .addCategory(Intent.CATEGORY_HOME)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+        assertTrue("the home screen didn't draw", shows("workspacePager"))
+        // The page is there before its icons are: a fresh process binds
+        // them once they have been rendered.
+        modelBefore.items.firstOrNull { it.container == ContainerType.WORKSPACE && it.label.isNotBlank() }
+            ?.let { device.wait(Until.hasObject(By.desc(it.label)), WAIT_MS) }
+        device.waitForIdle()
+        // Started while already in front, the launcher takes this as the
+        // home button pressed again, which may be set to open the drawer.
+        if (device.hasObject(By.res(appId, "drawerSheet"))) {
+            device.pressBack()
+            device.wait(Until.gone(By.res(appId, "drawerSheet")), WAIT_MS)
+        }
+    }
+
+    // The store as it was, key for key: not a backup import, which would
+    // leave every setting stored where before only the changed ones were.
+    @After
+    fun putTheLayoutBack() {
+        runBlocking {
+            context.supernovaStore.edit { store ->
+                store.clear()
+                store += storeBefore
+            }
+            assertEquals("the layout wasn't restored", modelBefore, graph.repository.modelFlow.first())
+            assertEquals("the settings weren't restored", prefsBefore, graph.preferences.snapshot())
+        }
+        autoBackups.deleteRecursively()
+        if (autoBackupsKept.exists()) autoBackupsKept.copyRecursively(autoBackups, overwrite = true)
+        autoBackupsKept.deleteRecursively()
+    }
+
+    @Test
+    fun anIconDragsToAFreeCell() {
+        assumeFalse("the desktop is locked", prefsBefore.desktopLocked)
+        val cols = prefsBefore.gridCols
+        val rows = prefsBefore.gridRows
+        val page = modelBefore.defaultPage
+        val icon = iconsOnPage(page).firstOrNull()
+        val free = WorkspaceGeometry.findFreeCell(modelBefore, page, 1, 1, cols, rows)
+        assumeNotNull("no icon to drag on the main page", icon)
+        assumeNotNull("no free cell on the main page", free)
+        val view = device.findObject(By.desc(icon!!.label))
+
+        // The grid as the page lays it out, checked against where the icon
+        // itself sits before anything is dragged by it.
+        val pager = device.findObject(By.res(appId, "workspacePager")).visibleBounds
+        val density = context.resources.displayMetrics.density
+        val padH = (prefsBefore.desktopPaddingH * density).toInt()
+        val padV = (prefsBefore.desktopPaddingV * density).toInt()
+        val cellW = (pager.width() - padH * 2) / cols.toFloat()
+        val cellH = (pager.height() - padV * 2) / rows.toFloat()
+        fun onScreen(cellX: Float, cellY: Float) =
+            Point((pager.left + padH + cellX * cellW).toInt(), (pager.top + padV + cellY * cellH).toInt())
+        val expected = cellOf(icon).let { (cellX, cellY) -> onScreen(cellX + HALF, cellY + HALF) }
+        val actual = view.visibleCenter
+        assumeTrue(
+            "the page's cells aren't where this test works them out to be",
+            abs(actual.x - expected.x) < cellW / 2 && abs(actual.y - expected.y) < cellH / 2
+        )
+
+        view.drag(onScreen(free!!.first + HALF, free.second + HALF), DRAG_SPEED)
+
+        val moved = awaitItem(icon.id) { it.page == page && sitsOn(it, free.first, free.second) }
+        assertNotNull("the icon didn't land on the free cell ${free.first},${free.second}", moved)
+        assertEquals(ContainerType.WORKSPACE, moved!!.container)
+    }
+
+    @Test
+    fun savingMembersReturnsToTheUpdatedFolder() {
+        assumeFalse(prefsBefore.desktopLocked)
+        val cols = prefsBefore.gridCols
+        val rows = prefsBefore.gridRows
+        val page = modelBefore.defaultPage
+        val free = WorkspaceGeometry.findFreeCell(modelBefore, page, 1, 1, cols, rows)
+        val apps = iconsOnPage(page).filter { it.itemType == ItemType.APP }.take(2)
+        assumeTrue(free != null && apps.size == 2)
+        val name = "Test checklist"
+        runBlocking {
+            graph.preferences.set(Pref.folderShowName, true)
+            graph.repository.addFolderToWorkspace(
+                DrawerGroup(name, emptySet()), apps.map {
+                    FolderCopy.App(LaunchableApp(it.packageName!!, it.className!!, it.label, it.userSerial))
+                }, page, free!!.first, free.second, cols, rows
+            )
+        }
+        val folder = runBlocking { graph.repository.modelFlow.first() }.items.single { it.label == name }
+        device.wait(Until.findObject(By.descContains(name)), WAIT_MS).click()
+        device.wait(Until.findObject(By.res(appId, "folderEditButton")), WAIT_MS).click()
+        device.wait(Until.findObject(By.text(context.getString(R.string.select_apps))), WAIT_MS).click()
+        device.wait(Until.findObject(By.clazz(android.widget.CheckedTextView::class.java).checked(false)), WAIT_MS)
+            .click()
+        device.findObject(By.text(context.getString(R.string.save))).click()
+        assertTrue("the card did not reopen", shows("folderGrid"))
+        val after = runBlocking { graph.repository.modelFlow.first() }
+        assertEquals(3, after.items.count { it.folderId == folder.id })
+        device.pressBack()
+    }
+
+    @Test
+    fun movingAWidgetKeepsResizeActionsAndItsSize() {
+        assumeFalse(prefsBefore.desktopLocked)
+        val cols = prefsBefore.gridCols
+        val rows = prefsBefore.gridRows
+        val page = modelBefore.defaultPage
+        val free = WorkspaceGeometry.findFreeCell(modelBefore, page, 2, 2, cols, rows)
+        assumeNotNull(free)
+        val label = "Test widget"
+        // An unbound widget uses the launcher's placeholder. No host id is allocated.
+        val model = runBlocking {
+            graph.repository.addWidget(
+                page, free!!.first, free.second, cols, rows, AppWidgetManager.INVALID_APPWIDGET_ID,
+                "test.invalid/.Widget", label, 2, 2
+            )
+            graph.repository.modelFlow.first()
+        }
+        val widget = model.items.single { it.label == label }
+        val spot = PlacementSpots.page(model, widget, page, cols, rows)
+            .filterIsInstance<PlacementSpots.Cell>().firstOrNull { !PlacementSpots.isWhere(it, widget) }
+        assumeNotNull(spot)
+        assertTrue(device.wait(Until.hasObject(By.text(label)), WAIT_MS))
+        val node = checkNotNull(findNode(instrumentation.uiAutomation.rootInActiveWindow) { it.text == label })
+        val actions = node.actionList.map { it.id }
+        assertTrue(R.id.a11y_narrower in actions && R.id.a11y_shorter in actions && R.id.a11y_remove in actions)
+        assertFalse(R.id.a11y_move_right in actions)
+        assertTrue(node.performAction(R.id.a11y_move_item))
+        val said = context.getString(R.string.a11y_spot_cell, spot!!.row, spot.column)
+        device.wait(Until.findObject(By.desc(said)), WAIT_MS)
+        val target = checkNotNull(findNode(instrumentation.uiAutomation.rootInActiveWindow) {
+            it.contentDescription == said
+        })
+        assertTrue(target.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+        val moved = checkNotNull(awaitItem(widget.id) { sitsOn(it, spot.cellX, spot.cellY) })
+        assertEquals(2 to 2, WorkspaceGeometry.wholeSpans(WorkspaceGeometry.itemRect(moved, cols, rows)))
+    }
+
+    @Test
+    fun pageTurnsUseShortPaneTitlesAndLeaveTheWindowTitleAlone() {
+        runBlocking {
+            graph.preferences.set(Pref.removeEmptyPages, false)
+            graph.preferences.set(Pref.infiniteScroll, false)
+            graph.preferences.set(Pref.drawerStyle, DrawerStyle.PAGED_GRID)
+            graph.preferences.set(Pref.drawerInfiniteScroll, false)
+            graph.preferences.set(Pref.drawerAutoKeyboard, false)
+            if (modelBefore.pageCount == 1) graph.repository.addPage()
+        }
+        device.waitForIdle()
+        fun turn(pagerId: Int, paneId: Int) {
+            instrumentation.runOnMainSync {
+                val activity = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
+                    .filterIsInstance<LauncherActivity>().single()
+                val pager = activity.findViewById<ViewPager2>(pagerId)
+                val count = checkNotNull(pager.adapter).itemCount
+                assertTrue("need two pages", count > 1)
+                val title = activity.title
+                val target = if (pager.currentItem == 0) 1 else 0
+                pager.setCurrentItem(target, false)
+                val pane = activity.findViewById<android.view.View>(paneId)
+                assertEquals(activity.getString(R.string.page_desc, target + 1, count), pane.accessibilityPaneTitle)
+                assertEquals(title, activity.title)
+            }
+        }
+        turn(R.id.workspacePager, R.id.workspacePager)
+        context.startActivity(ExternalActions.intentFor(context, GestureBinding(GestureAction.OPEN_DRAWER)))
+        assertTrue(shows("drawerPager"))
+        device.waitForIdle()
+        turn(R.id.drawerPager, R.id.drawerSheet)
+        device.pressBack()
+    }
+
+    @Test
+    fun feedAndHomeReturnNameTheirPanes() {
+        runBlocking { graph.preferences.set(Pref.feedEnabled, true) }
+        device.waitForIdle()
+        context.startActivity(ExternalActions.intentFor(context, GestureBinding(GestureAction.OPEN_FEED)))
+        assertTrue(shows("feedPane"))
+        device.waitForIdle()
+        val feed = findNode(instrumentation.uiAutomation.rootInActiveWindow) {
+            it.paneTitle == context.getString(R.string.settings_section_feed)
+        }
+        assertNotNull(feed)
+        device.pressBack()
+        device.waitForIdle()
+        val home = findNode(instrumentation.uiAutomation.rootInActiveWindow) {
+            it.paneTitle == context.getString(
+                R.string.home_page_pane_title, modelBefore.defaultPage + 1, modelBefore.pageCount
+            )
+        }
+        assertNotNull(home)
+    }
+
+    @Test
+    fun aScreenReaderMovesAnIconWithMoveItem() {
+        assumeFalse("the desktop is locked", prefsBefore.desktopLocked)
+        val page = modelBefore.defaultPage
+        // An icon, and a free cell on its page other than its own.
+        val choice = iconsOnPage(page).firstNotNullOfOrNull { icon ->
+            PlacementSpots.page(modelBefore, icon, page, prefsBefore.gridCols, prefsBefore.gridRows)
+                .filterIsInstance<PlacementSpots.Cell>()
+                .firstOrNull { it.cellX != icon.cellX || it.cellY != icon.cellY }
+                ?.let { icon to it }
+        }
+        assumeNotNull("no icon on the main page has a free cell to go to", choice)
+        val (icon, spot) = choice!!
+
+        // The way a screen reader reaches it: the icon's Move item, then the
+        // spot that says the cell, double tapped.
+        val node = findNode(instrumentation.uiAutomation.rootInActiveWindow) { it.contentDescription == icon.label }
+        assertNotNull("the icon has no accessibility node", node)
+        val moveItem = context.getString(R.string.a11y_move_item)
+        val action = node!!.actionList.firstOrNull { it.label == moveItem }
+        assertNotNull("the icon doesn't offer \"$moveItem\"", action)
+        assertTrue("Move item wasn't taken", node.performAction(action!!.id))
+
+        val said = context.getString(R.string.a11y_spot_cell, spot.row, spot.column)
+        var target: android.view.accessibility.AccessibilityNodeInfo? = null
+        val deadline = android.os.SystemClock.uptimeMillis() + WAIT_MS
+        while (target == null && android.os.SystemClock.uptimeMillis() < deadline) {
+            target = findNode(instrumentation.uiAutomation.rootInActiveWindow) { it.contentDescription == said }
+            if (target == null) Thread.sleep(POLL_MS)
+        }
+        assertNotNull("no spot says \"$said\"", target)
+        val click = android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK
+        assertTrue("the spot wasn't taken", target!!.performAction(click))
+
+        val moved = awaitItem(icon.id) { sitsOn(it, spot.cellX, spot.cellY) }
+        assertNotNull("the icon didn't move to ${spot.cellX},${spot.cellY}", moved)
+    }
+
+    @Test
+    fun importPreviewWritesNothingAndDropsMissingAppsAndEmptyFolders() = runBlocking {
+        // No package, so nothing to find missing: it stays.
+        val kept = LauncherItem(
+            id = "kept-fixture", itemType = ItemType.SHORTCUT, label = "Kept", intentUri = "https://example.com"
+        )
+        // A folder whose only app is gone goes with it.
+        val folder = LauncherItem(id = "folder-fixture", itemType = ItemType.FOLDER, label = "Folder", cellX = 1)
+        val missing = LauncherItem(
+            id = "missing-fixture", itemType = ItemType.APP, packageName = "fixture.missing.app",
+            className = "fixture.missing.app.Main", label = "Missing app",
+            container = ContainerType.FOLDER, folderId = folder.id
+        )
+        // As another launcher's folder of only folders arrives.
+        val emptyFolder = LauncherItem(
+            id = "empty-folder-fixture", itemType = ItemType.FOLDER, label = "Empty", cellX = 2
+        )
+        val raw = Json.encodeToString(
+            BackupPayload(1, 0L, LauncherModel(items = listOf(kept, folder, missing, emptyFolder)), prefsBefore)
+        )
+        val installed = { pkg: String, _: Long -> pkg != missing.packageName }
+        val files = graph.repository.autoBackups()
+        val preview = graph.repository.importBackup(raw, installed, { _, _ -> false }, preview = true)
+        assertEquals(1, preview.restored)
+        assertEquals(1, preview.droppedMissingApps)
+        assertEquals(modelBefore, graph.repository.modelFlow.first())
+        assertEquals(files, graph.repository.autoBackups())
+
+        val applied = graph.repository.importBackup(raw, installed, { _, _ -> false })
+        assertEquals(preview, applied)
+        assertEquals(listOf(kept.id), graph.repository.modelFlow.first().items.map { it.id })
+    }
+
+    @Test
+    fun aBackupRestoresTheLayoutAndSettingsItWasTakenFrom() = runBlocking {
+        // A change to each half of what a backup holds.
+        graph.repository.setAppOverride(PROBE_APP) { it.copy(customLabel = "layout edit test") }
+        graph.preferences.set(Pref.dockLabels, !prefsBefore.dockLabels)
+        assertNotEquals(modelBefore, graph.repository.modelFlow.first())
+        assertNotEquals(prefsBefore, graph.preferences.snapshot())
+
+        // Restored the way Settings restores one: apps that are gone and
+        // widgets no longer bound are judged for real.
+        val manager = AppWidgetManager.getInstance(context)
+        val hostIds = SupernovaWidgetHost(context.applicationContext, SupernovaWidgetHost.HOST_ID).appWidgetIds.toSet()
+        val result = graph.repository.importBackup(
+            backup,
+            isInstalled = { pkg, serial -> graph.catalog.isInstalled(pkg, serial) },
+            widgetBound = { id, provider ->
+                id in hostIds && provider != null &&
+                    manager.getAppWidgetInfo(id)?.provider?.flattenToString() == provider
+            }
+        )
+
+        val restored = graph.repository.modelFlow.first()
+        assertEquals(prefsBefore, graph.preferences.snapshot())
+        assertEquals(null, restored.appOverrides[PROBE_APP])
+        assertEquals(restored.items.size, result.restored)
+        // With no app gone and no widget unbound since, which is the usual
+        // case for a phone's own layout, it comes back whole.
+        if (result.droppedMissingApps == 0 && result.widgetsNeedingRebind == 0) assertEquals(modelBefore, restored)
+    }
+
+    // The icons on the page that only one view on screen is called by.
+    private fun iconsOnPage(page: Int): List<LauncherItem> = modelBefore.items.filter { item ->
+        item.container == ContainerType.WORKSPACE && item.page == page &&
+            (item.itemType == ItemType.APP || item.itemType == ItemType.SHORTCUT) &&
+            item.label.isNotBlank() && device.findObjects(By.desc(item.label)).size == 1
+    }
+
+    // The cell an icon is shown in, by its top-left corner; whole numbers
+    // for one sitting on the grid.
+    private fun cellOf(item: LauncherItem): Pair<Float, Float> =
+        WorkspaceGeometry.itemRect(item, prefsBefore.gridCols, prefsBefore.gridRows).let { it.left to it.top }
+
+    private fun sitsOn(item: LauncherItem, cellX: Int, cellY: Int): Boolean =
+        cellOf(item).let { (x, y) -> abs(x - cellX) < NEAR && abs(y - cellY) < NEAR }
+
+    private fun awaitItem(id: String, landed: (LauncherItem) -> Boolean): LauncherItem? = runBlocking {
+        repeat(POLLS) {
+            val item = graph.repository.modelFlow.first().items.firstOrNull { it.id == id }
+            if (item != null && landed(item)) return@runBlocking item
+            delay(POLL_MS)
+        }
+        null
+    }
+
+    private fun findNode(
+        root: AccessibilityNodeInfo?,
+        matches: (AccessibilityNodeInfo) -> Boolean
+    ): AccessibilityNodeInfo? {
+        root ?: return null
+        if (matches(root)) return root
+        for (i in 0 until root.childCount) {
+            findNode(root.getChild(i), matches)?.let { return it }
+        }
+        return null
+    }
+
+    private fun shows(viewId: String): Boolean =
+        device.wait(Until.hasObject(By.res(appId, viewId)), WAIT_MS)
+
+    private companion object {
+        const val WAIT_MS = 5_000L
+        const val POLL_MS = 100L
+        const val POLLS = 50
+        const val DRAG_SPEED = 1_500
+        const val HALF = 0.5f
+
+        // A free-positioned icon's cell is worked out from a fraction.
+        const val NEAR = 0.05f
+
+        // An override under a key no app has: it changes the layout document
+        // without showing anywhere.
+        const val PROBE_APP = "0/com.supernova.launcher.test.probe/Probe"
+    }
+}

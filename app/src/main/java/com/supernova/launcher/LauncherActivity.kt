@@ -1223,6 +1223,18 @@ class LauncherActivity :
 
     override fun onResume() {
         super.onResume()
+        val p = viewModel.state.value.prefs
+        if (Animations.enabled(p) && p.launchAnimation == LaunchAnimation.SPRING_POP) {
+            binding.workspacePager.animate().cancel()
+            binding.workspacePager.scaleX = 0.94f
+            binding.workspacePager.scaleY = 0.94f
+            binding.workspacePager.alpha = 0.75f
+            binding.workspacePager.animate()
+                .scaleX(1f).scaleY(1f).alpha(1f)
+                .setDuration((340L * Animations.factor(p)).toLong().coerceAtLeast(120L))
+                .setInterpolator(android.view.animation.PathInterpolator(0.22f, 1.16f, 0.36f, 1.0f))
+                .start()
+        }
         // Cleared after onNewIntent, which runs first on the way back in.
         val returning = appReturn.takeIf { startedSinceResume }
         // A quick Back can resume us before onStop clears the lift.
@@ -3569,7 +3581,11 @@ class LauncherActivity :
     // app opens with once its circle has filled the screen; Adaptive icon
     // falls back to the plain scale-up when its icon can't be pictured.
     private fun launchOptions(style: LaunchAnimation, anchor: View): android.os.Bundle = when (style) {
-        LaunchAnimation.SPRING_POP -> android.app.ActivityOptions.makeCustomAnimation(this, R.anim.launch_spring_enter, R.anim.launch_spring_exit)
+        LaunchAnimation.SPRING_POP -> {
+            val r = android.graphics.Rect()
+            anchor.getGlobalVisibleRect(r)
+            android.app.ActivityOptions.makeScaleUpAnimation(anchor, 0, 0, r.width(), r.height())
+        }
         LaunchAnimation.SYSTEM, LaunchAnimation.REVEAL -> android.app.ActivityOptions
             .makeClipRevealAnimation(anchor, 0, 0, anchor.width, anchor.height)
         LaunchAnimation.ADAPTIVE_ICON, LaunchAnimation.ZOOM -> android.app.ActivityOptions

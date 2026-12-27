@@ -231,7 +231,7 @@ class LaunchPrelude(private val root: ViewGroup) {
         // the launcher.
         const val COVER_HOLD_MS = 1000L
         // Launcher3's AGGRESSIVE_EASE and EXAGGERATED_EASE.
-        val AGGRESSIVE_EASE = android.view.animation.OvershootInterpolator(1.35f)
+        val AGGRESSIVE_EASE = PathInterpolator(0.18f, 1.12f, 0.32f, 1.0f)
         val EXAGGERATED_EASE = PathInterpolator(
             android.graphics.Path().apply {
                 moveTo(0f, 0f)
@@ -256,8 +256,8 @@ internal class IconLanding(private val icon: View) {
 
     companion object {
         const val SETTLE_MS = 450L
-        private val EASE = android.view.animation.OvershootInterpolator(2.6f)
-        private const val EXTRA_SCALE = 0.34f
+        private val EASE = PathInterpolator(0.22f, 1.18f, 0.36f, 1.0f)
+        private const val EXTRA_SCALE = 0.22f
     }
 }
 
@@ -299,6 +299,6 @@ class IconLift(
 
     companion object {
         const val TOTAL_MS = 450f
-        const val FADE_DELAY_MS = 95f
+        const val FADE_DELAY_MS = 65f
     }
 }

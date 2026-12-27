@@ -63,6 +63,7 @@ android {
             isPseudoLocalesEnabled = true
         }
         release {
+            signingConfig = signingConfigs.getByName("debug")
             signingConfig = signingConfigs.findByName("release")
             isMinifyEnabled = true
             isShrinkResources = true
